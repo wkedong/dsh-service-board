@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Service board",
-    "description": "Open 服务 in the left sidebar panel list to see background jobs and Agent terminal services started inside this DSH host, grouped by workspace, with listening ports, process IDs and health checks. Stop a background job from its expanded row. Services are read-only; ports are discovered from the local process tree and may miss detached processes."
+    "description": "Open 服务 in the left sidebar panel list to see background jobs, agent terminals and services started manually in right-sidebar terminals inside this DSH host, grouped by workspace, with listening ports, process IDs and health checks. Stop a background job from its expanded row. Services are read-only; ports are discovered from the local process tree and may miss detached processes."
   }
 }

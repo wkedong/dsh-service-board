@@ -170,6 +170,20 @@ a.dsb-port:hover { background: color-mix(in srgb, var(--dsw-alias-brand-primary)
       return service.rawStatus === 'running' || service.rawStatus === 'stopping'
     }
 
+    function terminalSourceLabel(service) {
+      const title = service.terminalName ? `「${service.terminalName}」` : ''
+      if (service.terminalChannel === 'sidebar') {
+        const opener = service.terminalOrigin === 'agent' ? 'Agent 打开' : '用户打开'
+        const control = service.terminalControl === 'user'
+          ? ' · 你正在输入'
+          : service.terminalControl === 'agent' ? ' · Agent 输入' : ''
+        return `右侧栏终端${title} · ${opener}${control}`
+      }
+      const shell = service.terminalType ? ` · ${service.terminalType}` : ''
+      const control = service.terminalControl === 'user' ? ' · 用户接管' : ''
+      return `Agent 终端${title}${shell}${control}`
+    }
+
     async function callSnapshot(fresh) {
       const response = await fetch(apiUrl(`snapshot${fresh ? '?fresh=1' : ''}`), { credentials: 'same-origin', cache: 'no-store' })
       let payload
@@ -362,7 +376,7 @@ a.dsb-port:hover { background: color-mix(in srgb, var(--dsw-alias-brand-primary)
       function renderDetails(service) {
         const wsTitle = service.workspaceId ? (workspaceNames.get(service.workspaceId) || service.workspaceId) : '未归属工作区'
         const fields = []
-        fields.push(['来源', service.kind === 'job' ? `后台任务 ${service.jobId}` : `终端 · ${service.terminalType || 'shell'}${service.terminalControl === 'user' ? '（用户控制）' : ''}`])
+        fields.push(['来源', service.kind === 'job' ? `后台任务 ${service.jobId}` : terminalSourceLabel(service)])
         if (service.sessionId) fields.push(['会话', shortSession(service.sessionId)])
         if (wsTitle) fields.push(['工作区', wsTitle])
         if (service.pid) fields.push(['进程', `PID ${service.pid}`])
@@ -405,7 +419,7 @@ a.dsb-port:hover { background: color-mix(in srgb, var(--dsw-alias-brand-primary)
               onClick: () => stopJob(service),
             }, stoppingId === service.id ? '正在请求…' : '停止任务') : null,
             !mayKill && service.kind === 'job' && (service.rawStatus === 'running' || service.rawStatus === 'stopping') ? h('span', { className: 'dsb-hint' }, '停止功能已关闭，当前为只读模式（allowKill: false）。') : null,
-            service.kind === 'terminal' ? h('span', { className: 'dsb-hint' }, '终端里的进程请在终端中停止；这里只做观察。') : null,
+            service.kind === 'terminal' ? h('span', { className: 'dsb-hint' }, '终端里的进程请到对应终端里停止（Ctrl+C 或关闭终端）；这里只做观察。') : null,
             service.kind === 'job' && service.status === 'orphan' ? h('span', { className: 'dsb-hint' }, '任务本身已结束，但它启动的子进程仍在监听端口。') : null,
           ),
         )
@@ -498,7 +512,7 @@ a.dsb-port:hover { background: color-mix(in srgb, var(--dsw-alias-brand-primary)
           data && groups.length === 0 ? h('div', { className: 'dsb-empty' },
             h('h2', null, services.length === 0 ? '当前没有后台服务或任务' : '没有符合当前筛选条件的服务'),
             h('p', null, services.length === 0
-              ? '在会话里以后台方式启动服务（或让 Agent 在终端里起服务），它有监听端口后会出现在这里，并按所属工作区分组。'
+              ? '在会话里以后台方式启动服务，让 Agent 在终端里起服务，或者在右侧栏终端里手动起服务：只要有监听端口，就会出现在这里，并按所属工作区分组。'
               : '可以清空搜索词、切回“全部”，或勾选“显示无端口的后台任务”。'),
             services.length === 0 ? h('p', null, '只统计当前 DSH 窗口启动的进程；其他 DSH 进程或系统服务不会出现。') : null,
           ) : null,

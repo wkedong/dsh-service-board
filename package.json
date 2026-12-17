@@ -1,7 +1,7 @@
 {
   "name": "dsh-service-board",
-  "version": "0.1.0",
-  "description": "Service board for DeepSeek Harness: background services grouped by workspace, with ports and health.",
+  "version": "0.2.0",
+  "description": "Service board for DeepSeek Harness: background jobs, agent and sidebar terminals, grouped by workspace, with ports and health.",
   "private": true,
   "type": "module",
   "license": "MIT",

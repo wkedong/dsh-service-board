@@ -88,7 +88,11 @@ test('buildSnapshot groups services by workspace and attributes ports through th
   const terminal = byId(snapshot, 'terminal:s2:term-1')
   assert.equal(terminal.kind, 'terminal')
   assert.equal(terminal.workspaceId, 'ws-a')
-  assert.equal(terminal.name, 'bash 终端')
+  // Named after the listening program; the shell's title stays in terminalName.
+  assert.equal(terminal.name, 'python http.server')
+  assert.equal(terminal.terminalName, 'bash 终端')
+  assert.equal(terminal.terminalChannel, 'agent-terminal')
+  assert.equal(terminal.terminalOrigin, null)
   assert.deepEqual(terminal.ports.map(port => port.port), [8000])
   assert.equal(terminal.ports[0].url, 'http://127.0.0.1:8000')
   assert.equal(terminal.ports[0].httpStatus, 404)

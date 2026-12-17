@@ -11,6 +11,7 @@ import {
 } from './parsers.js'
 import { createScanner } from './scanner.js'
 import { probeEndpoint } from './probe.js'
+import { collectWebTerminals } from './web-terminals.js'
 
 const COMMON_HTTP_PORTS = new Set([
   80, 443, 3000, 3001, 3002, 4200, 5000, 5173, 5174, 5500, 7000, 7070, 8000, 8001,
@@ -65,6 +66,7 @@ function stripTrailingSlash(text) {
  */
 export function buildSnapshot(input = {}) {
   const now = input.now ?? Date.now()
+  const platform = input.platform ?? process.platform
   const scan = input.scan ?? { at: 0, ports: [], procs: [], errors: [] }
   const probes = input.probes ?? new Map()
   const listeners = Array.isArray(scan.ports) ? scan.ports : []
@@ -98,23 +100,50 @@ export function buildSnapshot(input = {}) {
       })
     }
   }
-  const resolveWorkspace = (sessionId) => {
-    if (sessionId == null) return null
-    let current = String(sessionId)
-    const seen = new Set()
-    while (current && !seen.has(current) && seen.size < 16) {
-      seen.add(current)
-      if (wsBySession.has(current)) return wsBySession.get(current)
-      current = headerBySession.get(current)?.parentSession
+  // A terminal started in a Session that is not in any workspace account can
+  // still be placed by the directory it was opened in. Workspace paths are
+  // canonical; match an exact path or the longest enclosing prefix.
+  const normalizePath = (value) => {
+    let normalized = String(value ?? '').trim().replace(/\\/g, '/').replace(/\/+$/, '')
+    if (platform === 'win32') normalized = normalized.toLowerCase()
+    return normalized
+  }
+  const workspacePaths = workspaces
+    .filter(workspace => typeof workspace.path === 'string' && workspace.path.trim() !== '')
+    .map(workspace => ({ id: workspace.id, path: normalizePath(workspace.path) }))
+    .sort((a, b) => b.path.length - a.path.length)
+  const resolveWorkspaceByPath = (cwd) => {
+    const directory = normalizePath(cwd)
+    if (!directory) return null
+    for (const workspace of workspacePaths) {
+      if (directory === workspace.path || directory.startsWith(`${workspace.path}/`)) return workspace.id
     }
     return null
+  }
+  const resolveWorkspace = (sessionId, cwd) => {
+    if (sessionId != null) {
+      let current = String(sessionId)
+      const seen = new Set()
+      while (current && !seen.has(current) && seen.size < 16) {
+        seen.add(current)
+        if (wsBySession.has(current)) return wsBySession.get(current)
+        current = headerBySession.get(current)?.parentSession
+      }
+    }
+    return cwd ? resolveWorkspaceByPath(cwd) : null
   }
 
   // Each listening socket is claimed by at most one owner: a terminal first,
   // then the job whose command matches an ancestor of the owning process.
+  // Two terminal sources exist: the Agent terminal registry and the right
+  // sidebar's interactive terminals. Both are attributed by their shell pid.
+  const terminalSources = [
+    ...(input.terminals ?? []).map(terminal => ({ ...terminal, channel: 'agent-terminal' })),
+    ...(input.webTerminals ?? []).map(terminal => ({ ...terminal, channel: 'sidebar' })),
+  ]
   const claimed = new Array(listeners.length).fill(null)
   const terminalClaims = []
-  for (const terminal of input.terminals ?? []) {
+  for (const terminal of terminalSources) {
     if (!terminal || terminal.status?.kind !== 'running') continue
     if (!Number.isInteger(terminal.pid) || terminal.pid <= 0 || !procMap.has(terminal.pid)) continue
     const indexes = []
@@ -222,18 +251,29 @@ export function buildSnapshot(input = {}) {
 
   for (const { terminal, indexes } of terminalClaims) {
     const owner = String(terminal.owner)
+    const channel = terminal.channel === 'sidebar' ? 'sidebar' : 'agent-terminal'
     const ports = buildPorts(indexes)
     if (ports.length === 0) continue
     const rawStatus = 'running'
+    // Name the row after the program that owns the port (for example
+    // "node vite.js" or "python http.server") instead of the shell's title;
+    // the title stays available as terminalName for the details line. A user
+    // terminal usually keeps a generic title such as "终端 1".
+    const listenerPid = ports[0]?.pid
+    const listenerProc = listenerPid != null ? procMap.get(listenerPid) : undefined
+    const processName = listenerProc && typeof listenerProc.cmd === 'string' && listenerProc.cmd.trim() !== ''
+      ? deriveName(listenerProc.cmd)
+      : ''
+    const fallbackName = terminal.name ? basename(terminal.name) : (terminal.type || 'terminal')
     services.push({
-      id: `terminal:${owner}:${terminal.sessionId}`,
+      id: channel === 'sidebar' ? `terminal:web:${owner}:${terminal.sessionId}` : `terminal:${owner}:${terminal.sessionId}`,
       kind: 'terminal',
-      name: terminal.name ? basename(terminal.name) : (terminal.type || 'terminal'),
+      name: processName || fallbackName,
       command: '',
       jobKind: null,
       rawStatus,
       status: computeStatus(rawStatus, ports),
-      workspaceId: resolveWorkspace(owner),
+      workspaceId: resolveWorkspace(owner, terminal.cwd),
       sessionId: owner,
       pid: terminal.pid ?? null,
       ports,
@@ -245,6 +285,9 @@ export function buildSnapshot(input = {}) {
       progress: null,
       terminalType: terminal.type ?? null,
       terminalControl: terminal.control ?? null,
+      terminalOrigin: terminal.origin ?? null,
+      terminalChannel: channel,
+      terminalName: terminal.name ?? null,
     })
   }
 
@@ -278,6 +321,9 @@ export function buildSnapshot(input = {}) {
       progress: typeof job.progress === 'string' ? job.progress.slice(0, 240) : null,
       terminalType: null,
       terminalControl: null,
+      terminalOrigin: null,
+      terminalChannel: null,
+      terminalName: null,
     })
   }
 
@@ -307,7 +353,7 @@ export function buildSnapshot(input = {}) {
     ok: true,
     generatedAt: now,
     hostName: input.hostName ?? os.hostname(),
-    platform: input.platform ?? process.platform,
+    platform,
     workspaces,
     services,
     stats,
@@ -377,6 +423,7 @@ export class Board {
     const agents = attempt(errors, () => ctx.get('agents')?.list() ?? [], [])
     const jobsSvc = ctx.get('jobs')
     const terminalsSvc = ctx.get('terminals')
+    const terminalController = ctx.get('terminalController')
     const registry = ctx.get('workspaceRegistry')
 
     const jobs = new Map()
@@ -398,6 +445,8 @@ export class Board {
         })
       }
     }
+    const webResult = collectWebTerminals(terminalController)
+    for (const message of webResult.errors) errors.push(message)
     const workspaces = attempt(errors, () => registry?.list() ?? [], []).map((workspace) => ({
       id: String(workspace.id),
       title: workspace.title ?? '',
@@ -408,13 +457,13 @@ export class Board {
         parentSession: header.parentSession != null ? String(header.parentSession) : undefined,
       })), []),
     }))
-    return { jobs: [...jobs.values()], terminals, workspaces }
+    return { jobs: [...jobs.values()], terminals, webTerminals: webResult.terminals, workspaces }
   }
 
   hasActivity() {
     try {
       const inputs = this.collectInputs()
-      if (inputs.terminals.length > 0) return true
+      if (inputs.terminals.length > 0 || (inputs.webTerminals?.length ?? 0) > 0) return true
       return inputs.jobs.some(job => isLive(job.status))
     } catch {
       return false

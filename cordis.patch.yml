@@ -1,0 +1,7 @@
+- insert:
+    - id: service-board
+      name: dsh-service-board
+      config:
+        scanIntervalMs: 4000
+        idleScanIntervalMs: 15000
+        probeTimeoutMs: 1200

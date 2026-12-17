@@ -5,6 +5,7 @@
  * and the probe cache.
  */
 import os from 'node:os'
+import fs from 'node:fs'
 import {
   ancestorChain, basename, commandMatches, deriveName, indexProcesses, isDescendantOf,
   isLocalAddress, normalizeSpace, probeHostFor, redactCommand,
@@ -20,6 +21,55 @@ const COMMON_HTTP_PORTS = new Set([
 ])
 
 const HTTP_PROCESS_HINT = /node|vite|webpack|next-server|nuxt|nginx|caddy|httpd|apache|python|uvicorn|gunicorn|flask|django|rails|puma|php|java|dotnet|deno|bun|envoy|traefik|hugo|astro|parcel|esbuild|live-server|serve\b/i
+
+/** Normalize a path for matching: forward slashes, no trailing separator, case-insensitive on Windows. */
+function normalizePathForMatch(value, platform) {
+  let normalized = String(value ?? '').trim().replace(/\\/g, '/').replace(/\/+$/, '')
+  if (platform === 'win32') normalized = normalized.toLowerCase()
+  return normalized
+}
+
+const ARGFILE_MAX_BYTES = 256 * 1024
+
+/**
+ * Read a JVM `@argfile` referenced by a command line, for workspace matching
+ * only. Guarded: absolute path, regular file, size cap, must look like text.
+ * Never executed, never written; the contents are not stored or displayed.
+ */
+function argfileText(cmd) {
+  const match = /(?:^|\s)@([A-Za-z]:[\\/][^\s"]+)/.exec(String(cmd ?? ''))
+  if (!match) return ''
+  try {
+    const stat = fs.statSync(match[1])
+    if (!stat.isFile() || stat.size > ARGFILE_MAX_BYTES) return ''
+    const buf = fs.readFileSync(match[1])
+    if (buf.includes(0)) return ''
+    return buf.toString('utf8')
+  } catch {
+    return ''
+  }
+}
+
+const PATH_BOUNDARY = new Set(['/', '\\', '"', "'", ';', ' ', ':', ',', ')'])
+
+/**
+ * Find the longest registered workspace whose path occurs in the text at a
+ * path boundary. `workspacePaths` must be pre-normalized and sorted longest
+ * first so the most specific enclosing workspace wins.
+ */
+function workspaceFromText(text, workspacePaths, platform) {
+  const normalized = normalizePathForMatch(text, platform)
+  if (!normalized) return null
+  for (const workspace of workspacePaths) {
+    let index = normalized.indexOf(workspace.path)
+    while (index >= 0) {
+      const after = normalized[index + workspace.path.length]
+      if (after === undefined || PATH_BOUNDARY.has(after)) return workspace.id
+      index = normalized.indexOf(workspace.path, index + 1)
+    }
+  }
+  return null
+}
 
 const isLive = status => status === 'running' || status === 'stopping'
 const isTerminalStatus = status => status === 'completed' || status === 'killed' || status === 'failed'
@@ -104,11 +154,7 @@ export function buildSnapshot(input = {}) {
   // A terminal started in a Session that is not in any workspace account can
   // still be placed by the directory it was opened in. Workspace paths are
   // canonical; match an exact path or the longest enclosing prefix.
-  const normalizePath = (value) => {
-    let normalized = String(value ?? '').trim().replace(/\\/g, '/').replace(/\/+$/, '')
-    if (platform === 'win32') normalized = normalized.toLowerCase()
-    return normalized
-  }
+  const normalizePath = (value) => normalizePathForMatch(value, platform)
   const workspacePaths = workspaces
     .filter(workspace => typeof workspace.path === 'string' && workspace.path.trim() !== '')
     .map(workspace => ({ id: workspace.id, path: normalizePath(workspace.path) }))
@@ -198,6 +244,26 @@ export function buildSnapshot(input = {}) {
     const list = jobClaims.get(proposal.job.id) ?? []
     list.push(proposal.index)
     jobClaims.set(proposal.job.id, list)
+  }
+
+  // Third pass: listeners claimed by nobody. A process started synchronously
+  // (Start-Process, nohup) or by a launcher that exits immediately has no live
+  // terminal and no job record, and its ancestor chain is broken, so the two
+  // passes above miss it. Attribute it to a workspace when a registered
+  // workspace path occurs in its command line, following a JVM @argfile when
+  // the command references one. These rows are plain workspace services: no
+  // session, no job, no terminal, so they carry no log and cannot be stopped.
+  const workspaceClaims = new Map()
+  for (let index = 0; index < listeners.length; index++) {
+    if (claimed[index]) continue
+    const proc = procMap.get(listeners[index].pid)
+    if (!proc) continue
+    const workspaceId = workspaceFromText(`${proc.cmd ?? ''}\n${argfileText(proc.cmd)}`, workspacePaths, platform)
+    if (!workspaceId) continue
+    claimed[index] = { kind: 'workspace' }
+    const list = workspaceClaims.get(workspaceId) ?? []
+    list.push(index)
+    workspaceClaims.set(workspaceId, list)
   }
 
   const probeTargets = []
@@ -326,6 +392,41 @@ export function buildSnapshot(input = {}) {
       terminalId: null,
       outputTotal: typeof job.output?.total === 'number' ? job.output.total : null,
       outputEarliest: typeof job.output?.earliest === 'number' ? job.output.earliest : null,
+      terminalType: null,
+      terminalControl: null,
+      terminalOrigin: null,
+      terminalChannel: null,
+      terminalName: null,
+    })
+  }
+
+  for (const [workspaceId, indexes] of workspaceClaims) {
+    const ports = buildPorts(indexes)
+    if (ports.length === 0) continue
+    const listenerPid = ports[0]?.pid
+    const listenerProc = listenerPid != null ? procMap.get(listenerPid) : undefined
+    const cmd = typeof listenerProc?.cmd === 'string' ? listenerProc.cmd : ''
+    services.push({
+      id: `process:${workspaceId}`,
+      kind: 'process',
+      name: deriveName(cmd) || (listenerProc?.name ?? 'process'),
+      command: redactCommand(cmd).slice(0, 2000),
+      jobKind: null,
+      rawStatus: 'running',
+      status: computeStatus('running', ports),
+      workspaceId,
+      sessionId: null,
+      pid: listenerPid ?? null,
+      ports,
+      startedAt: listenerProc && listenerProc.start > 0 ? listenerProc.start : null,
+      finishedAt: null,
+      uptimeMs: listenerProc && listenerProc.start > 0 ? Math.max(0, now - listenerProc.start) : null,
+      exitCode: null,
+      detail: null,
+      progress: null,
+      terminalId: null,
+      outputTotal: null,
+      outputEarliest: null,
       terminalType: null,
       terminalControl: null,
       terminalOrigin: null,

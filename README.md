@@ -55,9 +55,10 @@ DeepSeek Harness 的服务看板插件：把当前 DSH Host 里跑着的后台�
 
 1. 先看终端（Agent 终端和右侧栏终端一起）：监听进程的 PID 是终端 `pid` 本身或它的后代，就归到该终端。终端优先级高于任务。
 2. 再看后台任务：监听进程往上找祖先，某个祖先的命令行包含任务 `label`（整条启动命令）就归该任务；多行脚本逐行尝试；单 token 的短 label 要求独立 token 匹配，不会把 `vite` 匹配到 `vite.exe`。Windows 上还会用进程启动时间卡窗口：不能早于任务开始前 5 秒，已结束的任务只能匹配在结束前启动的进程（这是为了防止把更早的同名旧进程算进来）。Linux/macOS 的 `ps` 输出没有可靠的启动时间，这个窗口不生效。
-3. 一个监听 socket 只归一个所有者；一个任务可以有多个端口（比如 Vite 的页面端口和 HMR 端口）。
-4. 端口号为 0、由系统分配的端口不在这里推断，必须由服务自己报告。
-5. `pty-send` 类型的任务只是向持久终端后台送了一段输入，不代表服务进程，看板里跳过。
+3. 再按工作区路径兜底：前两条都没认领的监听进程——典型是用 `Start-Process`、`nohup` 或会立即退出的启动器拉起、进程已经孤儿化、祖先链断掉的服务——如果它的命令行（命令行引用 JVM `@argfile` 时连同 argfile 内容）里出现某个已注册工作区的路径，就归到该工作区，作为一条「本机进程」行。这类行没有会话、没有任务、没有日志，也不能在看板里停止。路径必须落在路径边界上（后面是分隔符、引号、分号、空格或结尾），`java-app-extra` 不会算进 `java-app`；多个工作区是彼此的父目录时，最长的那个优先。
+4. 一个监听 socket 只归一个所有者；一个任务可以有多个端口（比如 Vite 的页面端口和 HMR 端口）。
+5. 端口号为 0、由系统分配的端口不在这里推断，必须由服务自己报告。
+6. `pty-send` 类型的任务只是向持久终端后台送了一段输入，不代表服务进程，看板里跳过。
 
 健康检查的地址取自监听地址：`0.0.0.0` 走 `127.0.0.1`，`::` 走 `::1`，具体地址按原样。HTTP HEAD 只在进程名/命令行命中常见 Web 服务特征，或端口属于常见 Web 端口时才发；非 HTTP 协议只报 TCP 可达，不会把「TCP 通但没有 HTTP 响应」当异常。快照里的 `url` 只有在本机回环地址且探测确实拿到 HTTP 状态码时才非空。不做 TLS 握手，所以 HTTPS 服务通常只有 TCP 结果、没有链接。
 
@@ -78,7 +79,7 @@ DeepSeek Harness 的服务看板插件：把当前 DSH Host 里跑着的后台�
 - **Agent 终端按 PID 树归属，这条是确定的。** `ctx.terminals` 覆盖 live Agent 的终端。
 - **右侧栏交互终端已纳入，但依赖运行时私有结构。** 这些终端由 `ctx.terminalController` 管理，其公开的 `list(sessionId)`（`WebTerminalInfo`）不带 pid，pid 要从控制器为 Host 生命周期保留的终端对象上读（`owners` → `terminals` → `info` / PTY handle）。这是 `@deepseek-ai/dsh-api-terminal-controller` 0.3.x 的运行时字段，不是公开契约；DSH 升级若改了结构，采集器会在扫描错误里给出一条中文诊断并跳过，看板的其余部分照常工作。在 Windows 上 node-pty 的 handle 会把连接前的 pid（0）冻结住，插件会退而读取真实 PTY 终端对象上的 pid（在 `0.3.0-rc.3` 上实测有效）。只收录 `state === 'running'` 且拿到正数 pid 的终端：关闭的终端不显示；终端行同样只做观察。
 - **只扫本机。** 通过 SSH / exec host 在远端启动的任务可以显示为任务行，但端口、PID、探活都发现不了（结果就是无端口、看不到进程）。看板不提供隧道。
-- **脱离进程树的进程发现不了。** PM2 守护进程、Docker 容器、WSL、tmux 会话里起的服务，监听端口不一定挂在本机原进程树上；这类只能靠显式声明（见下）。
+- **脱离进程树、且命令行里又没有工作区路径的进程发现不了。** 用「工作区路径兜底」（见端口归属规则第 3 条）能抓到启动器已退出、进程孤儿化、但命令行或 `@argfile` 里带着工作区路径的服务（例如 `Start-Process` 拉起的 Spring Boot 应用）。命令行里既没有工作区路径、argfile 也不含的路径（比如纯 `postgres -D C:\data`）、PM2 守护进程、Docker 容器、WSL、tmux 会话里起的服务，仍然只能靠显式声明（见下）。
 - **孤儿进程条目只在任务记录还在时存在。** 任务结束但子进程仍在监听 → 显示「孤儿进程」。如果 owner 会话随后被关闭，DSH 会把任务记录从内存删掉，这个条目也就一起消失，哪怕子进程还活着。
 - **健康探测只对 HTTP 有意义。** 数据库、消息队列、自定义 TCP 协议只显示 TCP 可达；HTTPS 端口不做 TLS 握手，因此通常只有 TCP 结果；不跟随重定向、不读响应体、不发认证。
 - **停止只作用于后台任务。** 调 `ctx.jobs.kill(jobId, ownerSessionId, reason)`，由任务自身收尾并触发完成通知；终端里的服务（Agent 终端或右侧栏终端）请到对应终端里停止（Ctrl+C 或关闭终端），插件只做观察，不写终端也不杀终端进程。
@@ -108,7 +109,7 @@ DeepSeek Harness 的服务看板插件：把当前 DSH Host 里跑着的后台�
 | `POST /service-board/api/kill`，body `{ "id": "job:<jobId>" }` | 停止一个后台任务。只接受看板里存在的 job 行；终端的 id 会被 400 拒绝 |
 | `POST /service-board/api/log`，body `{ "id", "cursor"?, "lines"? }` | 读一个任务的输出尾部（字节游标）或一个终端的滚动缓冲页（行偏移）。任务最多取 64 KB 尾部，终端最多 1000 行；`capabilities.log` 为 `false` 时 403 |
 
-快照主要字段：`workspaces[]`、`services[]`、`stats{services,running,stopping,probing,degraded,unreachable,orphan,stopped,tasks}`、`scan{at,durationMs,errors,stale,portsOk,procsOk}`、`capabilities{kill,log}`、`hostName`、`platform`、`generatedAt`。每个服务有 `id`、`kind`（`job` / `terminal`）、`name`、`status`、`rawStatus`、`workspaceId`、`sessionId`、`pid`、`ports[]`（`port`、`addresses[]`、`url`、`loopback`、`tcp`、`httpStatus`、`latencyMs`、`probeError`、`checkedAt`）以及任务相关的 `jobId`、`command`、`startedAt`、`finishedAt`、`exitCode`、`detail`。终端行另有 `terminalChannel`（`agent-terminal` / `sidebar`）、`terminalOrigin`（`user` / `agent`，右侧栏终端记录谁打开的）、`terminalName`（终端标题；行名称优先取占用端口的进程命令名）、`terminalControl`（`user` / `agent`，表示谁在输入）。日志读取的边界：任务只能读到输出环形缓冲里还留着的字节（默认保留 256 KB，结束后裁剪到 16 KB），终端只能读到滚动缓冲内的行，更早的内容读不到。
+快照主要字段：`workspaces[]`、`services[]`、`stats{services,running,stopping,probing,degraded,unreachable,orphan,stopped,tasks}`、`scan{at,durationMs,errors,stale,portsOk,procsOk}`、`capabilities{kill,log}`、`hostName`、`platform`、`generatedAt`。每个服务有 `id`、`kind`（`job` / `terminal` / `process`）、`name`、`status`、`rawStatus`、`workspaceId`、`sessionId`、`pid`、`ports[]`（`port`、`addresses[]`、`url`、`loopback`、`tcp`、`httpStatus`、`latencyMs`、`probeError`、`checkedAt`）以及任务相关的 `jobId`、`command`、`startedAt`、`finishedAt`、`exitCode`、`detail`。`process` 是按工作区路径兜底归属的本机进程行，`sessionId` 为 `null`、没有日志也不能停止。终端行另有 `terminalChannel`（`agent-terminal` / `sidebar`）、`terminalOrigin`（`user` / `agent`，右侧栏终端记录谁打开的）、`terminalName`（终端标题；行名称优先取占用端口的进程命令名）、`terminalControl`（`user` / `agent`，表示谁在输入）。日志读取的边界：任务只能读到输出环形缓冲里还留着的字节（默认保留 256 KB，结束后裁剪到 16 KB），终端只能读到滚动缓冲内的行，更早的内容读不到。
 
 ## 数据与安全
 
@@ -116,6 +117,7 @@ DeepSeek Harness 的服务看板插件：把当前 DSH Host 里跑着的后台�
 - 端口/进程扫描全部是只读系统查询，不监听新端口，不碰无关进程。
 - 会从浏览器触发系统查询：`snapshot` 最多每几秒一次；每个已归属端口一次 TCP 连接，HTTP 候选再加一次 HEAD。
 - 命令文本在离开 Host 前脱敏：URL 里的 `user:password@`、`Authorization` 头、`password/token/secret/api_key` 类赋值、`--password value` 形式、常见的 `sk-…`/`ghp_…` 前缀。展示截断到 2000 字符。**脱敏是模式匹配，不是保证**：不要在看板里展示你不想让同屏的人看到的命令。
+- 「工作区路径兜底」会读取进程命令行里 `@` 引用的 JVM argfile，只为从中找出工作区路径：仅限绝对路径、普通文件、不超过 256 KB、且看起来是文本（含 NUL 即跳过）；读不到、超限或是二进制就静默跳过。argfile 内容不展示、不存储、不执行，只用一次路径匹配。
 - 不读取服务响应体，不保存任何 HTTP 响应内容。
 - `/kill` 只要求「Web 会话已认证」；DSH 把 Host 共享给其他已配对 peer 时，对方也可能调用这个 POST。共享场景请设 `allowKill: false`，或者不要开放本页面。
 
@@ -137,7 +139,7 @@ cordis.patch.yml    bundle 行与默认配置
 ```
 
 ```sh
-node --test test/        # 28 个用例，需要 Node 22+
+node --test test/        # 34 个用例，需要 Node 22+
 ```
 
 零 npm 依赖，`npm test` 等价于上面的命令。Client 侧不 import 任何 `@deepseek-ai/dsh-client-*` 包，只用运行时模块表里的 `react` 和宿主主题变量（`--dsw-alias-*`）。

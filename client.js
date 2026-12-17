@@ -422,7 +422,7 @@ a.dsb-port:hover { background: color-mix(in srgb, var(--dsw-alias-brand-primary)
       function renderDetails(service) {
         const wsTitle = service.workspaceId ? (workspaceNames.get(service.workspaceId) || service.workspaceId) : '未归属工作区'
         const fields = []
-        fields.push(['来源', service.kind === 'job' ? `后台任务 ${service.jobId}` : terminalSourceLabel(service)])
+        fields.push(['来源', service.kind === 'job' ? `后台任务 ${service.jobId}` : service.kind === 'process' ? '本机进程 · 按工作区路径归属' : terminalSourceLabel(service)])
         if (service.sessionId) fields.push(['会话', shortSession(service.sessionId)])
         if (wsTitle) fields.push(['工作区', wsTitle])
         if (service.pid) fields.push(['进程', `PID ${service.pid}`])
@@ -475,6 +475,7 @@ a.dsb-port:hover { background: color-mix(in srgb, var(--dsw-alias-brand-primary)
             }, stoppingId === service.id ? '正在请求…' : '停止任务') : null,
             !mayKill && service.kind === 'job' && (service.rawStatus === 'running' || service.rawStatus === 'stopping') ? h('span', { className: 'dsb-hint' }, '停止功能已关闭，当前为只读模式（allowKill: false）。') : null,
             service.kind === 'terminal' ? h('span', { className: 'dsb-hint' }, '终端里的进程请到对应终端里停止（Ctrl+C 或关闭终端）；这里只做观察。') : null,
+            service.kind === 'process' ? h('span', { className: 'dsb-hint' }, '该进程按命令行里的工作区路径归属，不是 DSH 任务或终端；看板只做观察，停止请自行处理。') : null,
             service.kind === 'job' && service.status === 'orphan' ? h('span', { className: 'dsb-hint' }, '任务本身已结束，但它启动的子进程仍在监听端口。') : null,
           ),
         )

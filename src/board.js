@@ -12,6 +12,7 @@ import {
 import { createScanner } from './scanner.js'
 import { probeEndpoint } from './probe.js'
 import { collectWebTerminals } from './web-terminals.js'
+import { buildJobLog, buildTerminalLog, LOG_CAP_BYTES } from './logs.js'
 
 const COMMON_HTTP_PORTS = new Set([
   80, 443, 3000, 3001, 3002, 4200, 5000, 5173, 5174, 5500, 7000, 7070, 8000, 8001,
@@ -283,6 +284,9 @@ export function buildSnapshot(input = {}) {
       exitCode: null,
       detail: null,
       progress: null,
+      terminalId: String(terminal.sessionId ?? ''),
+      outputTotal: null,
+      outputEarliest: null,
       terminalType: terminal.type ?? null,
       terminalControl: terminal.control ?? null,
       terminalOrigin: terminal.origin ?? null,
@@ -319,6 +323,9 @@ export function buildSnapshot(input = {}) {
       exitCode: typeof job.exitCode === 'number' ? job.exitCode : null,
       detail: typeof job.detail === 'string' ? job.detail.slice(0, 240) : null,
       progress: typeof job.progress === 'string' ? job.progress.slice(0, 240) : null,
+      terminalId: null,
+      outputTotal: typeof job.output?.total === 'number' ? job.output.total : null,
+      outputEarliest: typeof job.output?.earliest === 'number' ? job.output.earliest : null,
       terminalType: null,
       terminalControl: null,
       terminalOrigin: null,
@@ -390,6 +397,7 @@ export class Board {
     this.scanning = null
     this.stopped = true
     this.readErrors = []
+    this.agentRefs = new Map()
     this.probe = options.probe ?? probeEndpoint
   }
 
@@ -429,8 +437,11 @@ export class Board {
     const jobs = new Map()
     for (const job of attempt(errors, () => jobsSvc?.list() ?? [], [])) jobs.set(job.id, job)
     const terminals = []
+    // Agent-terminal reads need the exact live owner object, not just its id.
+    this.agentRefs.clear()
     for (const agent of agents) {
       if (!agent || agent.id == null) continue
+      this.agentRefs.set(String(agent.id), agent)
       for (const job of attempt(errors, () => jobsSvc?.list(agent.id) ?? [], [])) jobs.set(job.id, job)
       for (const terminal of attempt(errors, () => terminalsSvc?.list(agent) ?? [], [])) {
         if (!terminal) continue
@@ -458,6 +469,84 @@ export class Board {
       })), []),
     }))
     return { jobs: [...jobs.values()], terminals, webTerminals: webResult.terminals, workspaces }
+  }
+
+  /** Line bound for one terminal log page. */
+  static LOG_MAX_LINES = 1000
+
+  /**
+   * Read the log of one service row by its board id. The row is resolved from
+   * the current snapshot, so the caller only needs the id the board itself
+   * handed out; owner authorization and terminal identity come from Host
+   * state, never from the request. Jobs read their output ring without moving
+   * the model cursor; terminals read a newest-relative scrollback page.
+   *
+   * @param {string} id - a service id from the latest snapshot
+   * @param {{ cursor?: number, lines?: number }} request - job: byte offset; terminal: newest-relative line offset
+   * @returns {Promise<object>} `{ ok, kind, text, ... }` or `{ ok: false, status, error }`
+   */
+  async readLog(id, request = {}) {
+    let service = this.snapshot().services.find(item => item.id === id)
+    // A first call before any scan has finished runs the scan in the
+    // background; wait for that first pass, then resolve against the fresh
+    // snapshot so log ids stay valid before the board's own timer has fired.
+    if (!service && this.lastScan.at === 0 && this.scanning) {
+      await this.scanning
+      service = this.snapshot().services.find(item => item.id === id)
+    }
+    if (!service) return { ok: false, status: 404, error: 'service not found' }
+    return this.readLogResolved(service, request)
+  }
+
+  /** Log read for an already-resolved snapshot row. */
+  async readLogResolved(service, request) {
+    const ctx = this.getContext()
+    const cursorRaw = Number(request.cursor)
+    const cursor = Number.isInteger(cursorRaw) && cursorRaw >= 0 ? cursorRaw : 0
+    const linesRaw = Number(request.lines)
+    const lines = Number.isInteger(linesRaw) && linesRaw >= 1
+      ? Math.min(linesRaw, Board.LOG_MAX_LINES)
+      : 400
+    const fail = (status, error) => ({ ok: false, status, error })
+
+    if (service.kind === 'job') {
+      const jobs = ctx.get('jobs')
+      if (!jobs || typeof jobs.readAt !== 'function') return fail(503, '后台任务注册表不可用')
+      let read
+      try {
+        read = jobs.readAt(service.jobId, cursor, service.sessionId ?? undefined)
+      } catch (error) {
+        return fail(502, String(error?.message ?? error).slice(0, 200))
+      }
+      return { ok: true, kind: 'job', ...buildJobLog(read, LOG_CAP_BYTES) }
+    }
+
+    if (service.kind !== 'terminal' || !service.terminalId) return fail(404, '该服务没有可读的日志来源')
+    const offset = cursor
+    if (service.terminalChannel === 'sidebar') {
+      const controller = ctx.get('terminalController')
+      if (!controller || typeof controller.readScreen !== 'function') return fail(503, '右侧栏终端服务不可用')
+      try {
+        const page = await controller.readScreen(
+          { id: service.sessionId },
+          service.terminalId,
+          { offset, count: lines, maxBytes: LOG_CAP_BYTES },
+        )
+        return { ok: true, kind: 'terminal', ...buildTerminalLog(page) }
+      } catch (error) {
+        return fail(502, String(error?.message ?? error).slice(0, 200))
+      }
+    }
+    const terminals = ctx.get('terminals')
+    if (!terminals || typeof terminals.read !== 'function') return fail(503, '终端注册表不可用')
+    const agent = this.agentRefs.get(String(service.sessionId))
+    if (!agent) return fail(410, '该会话已结束，Agent 终端日志不可用')
+    try {
+      const page = terminals.read(agent, service.terminalId, { offset, count: lines })
+      return { ok: true, kind: 'terminal', ...buildTerminalLog(page) }
+    } catch (error) {
+      return fail(502, String(error?.message ?? error).slice(0, 200))
+    }
   }
 
   hasActivity() {

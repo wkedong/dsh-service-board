@@ -12,6 +12,7 @@ DeepSeek Harness 的服务看板插件：把当前 DSH Host 里跑着的后台�
 - 服务按工作区分组，顺序跟工作区注册表一致；找不到归属的放在最后的「未归属工作区」。
 - 每行显示状态、名称、端口、PID、运行时长、探活延迟。只有本机回环地址、且 HTTP 探测已经拿到状态码的端口才渲染成可点的 `:5173` 链接（`http://`，新标签页打开）；HTTPS 端口和纯 TCP 协议只显示端口号，不猜协议。
 - 展开一行看来源（后台任务 id / 终端来源：Agent 终端、还是右侧栏里谁打开的终端）、会话、工作区、进程、启动时间、端口绑定地址与探活细节、脱敏后的命令。后台任务还带「复制端口」和「停止任务」按钮。终端行的名称优先取占用端口的进程命令名（比如 `node vite.js`），终端自己的标题在详情里以「终端名」展示。
+- 每个后台任务和终端行都能展开「输出」看运行日志：后台任务读 DSH 的任务输出环形缓冲（最多保留 256 KB），终端读终端自己的滚动缓冲（渲染后的屏幕文本，含右侧栏终端）。按需读取，不随轮询自动刷新，点「重新读取」拿最新尾部；缓冲被覆盖或超出读取上限时会在日志顶部标注。
 - 可以搜索名称、命令、端口、会话（完整 id 和界面显示的短 id 都能搜到）；可以在「全部 / 仅活跃」间切换；默认不显示没有监听端口的后台任务，勾选「显示无端口的后台任务」可以看到它们。
 - 页头副标题的「采集于」是最近一次本机端口扫描的时间，不是每 2 秒一次的轮询时间；扫描失败而沿用旧数据时会标「上次成功采集」。复制、停止的反馈固定在视口底部的提示条里，滚动到列表底部也能看到。
 - 界面文案目前只有中文。
@@ -93,6 +94,7 @@ DeepSeek Harness 的服务看板插件：把当前 DSH Host 里跑着的后台�
 | `idleScanIntervalMs` | `15000` | 空闲扫描间隔（不小于 scanIntervalMs，最大 300000） |
 | `probeTimeoutMs` | `1200` | 单次 TCP / HTTP 探活超时（200–5000） |
 | `allowKill` | `true` | 设为 `false` 关闭 `POST /service-board/api/kill`；快照的 `capabilities.kill` 为 `false`，面板隐藏停止按钮并显示只读提示 |
+| `allowLog` | `true` | 设为 `false` 关闭 `POST /service-board/api/log`；快照的 `capabilities.log` 为 `false`，面板隐藏输出区 |
 
 无端口自动发现和探活失败重试没有单独开关；`allowKill: false` 适合在共享给非 owner 的页面里只读观察。
 
@@ -104,8 +106,9 @@ DeepSeek Harness 的服务看板插件：把当前 DSH Host 里跑着的后台�
 |---|---|
 | `GET /service-board/api/snapshot` | 返回当前快照。可选 `?fresh=1` 先强制完成一次扫描再返回 |
 | `POST /service-board/api/kill`，body `{ "id": "job:<jobId>" }` | 停止一个后台任务。只接受看板里存在的 job 行；终端的 id 会被 400 拒绝 |
+| `POST /service-board/api/log`，body `{ "id", "cursor"?, "lines"? }` | 读一个任务的输出尾部（字节游标）或一个终端的滚动缓冲页（行偏移）。任务最多取 64 KB 尾部，终端最多 1000 行；`capabilities.log` 为 `false` 时 403 |
 
-快照主要字段：`workspaces[]`、`services[]`、`stats{services,running,stopping,probing,degraded,unreachable,orphan,stopped,tasks}`、`scan{at,durationMs,errors,stale,portsOk,procsOk}`、`capabilities{kill}`、`hostName`、`platform`、`generatedAt`。每个服务有 `id`、`kind`（`job` / `terminal`）、`name`、`status`、`rawStatus`、`workspaceId`、`sessionId`、`pid`、`ports[]`（`port`、`addresses[]`、`url`、`loopback`、`tcp`、`httpStatus`、`latencyMs`、`probeError`、`checkedAt`）以及任务相关的 `jobId`、`command`、`startedAt`、`finishedAt`、`exitCode`、`detail`。终端行另有 `terminalChannel`（`agent-terminal` / `sidebar`）、`terminalOrigin`（`user` / `agent`，右侧栏终端记录谁打开的）、`terminalName`（终端标题；行名称优先取占用端口的进程命令名）、`terminalControl`（`user` / `agent`，表示谁在输入）。
+快照主要字段：`workspaces[]`、`services[]`、`stats{services,running,stopping,probing,degraded,unreachable,orphan,stopped,tasks}`、`scan{at,durationMs,errors,stale,portsOk,procsOk}`、`capabilities{kill,log}`、`hostName`、`platform`、`generatedAt`。每个服务有 `id`、`kind`（`job` / `terminal`）、`name`、`status`、`rawStatus`、`workspaceId`、`sessionId`、`pid`、`ports[]`（`port`、`addresses[]`、`url`、`loopback`、`tcp`、`httpStatus`、`latencyMs`、`probeError`、`checkedAt`）以及任务相关的 `jobId`、`command`、`startedAt`、`finishedAt`、`exitCode`、`detail`。终端行另有 `terminalChannel`（`agent-terminal` / `sidebar`）、`terminalOrigin`（`user` / `agent`，右侧栏终端记录谁打开的）、`terminalName`（终端标题；行名称优先取占用端口的进程命令名）、`terminalControl`（`user` / `agent`，表示谁在输入）。日志读取的边界：任务只能读到输出环形缓冲里还留着的字节（默认保留 256 KB，结束后裁剪到 16 KB），终端只能读到滚动缓冲内的行，更早的内容读不到。
 
 ## 数据与安全
 
@@ -126,14 +129,15 @@ src/scanner.js      平台扫描命令封装
 src/probe.js        TCP + HTTP HEAD 探活
 src/board.js        buildSnapshot（纯函数）与 Board（定时器、缓存、探活调度）
 src/web-terminals.js  右侧栏交互终端采集（terminalController 运行时表，防御式读取）
-test/               node:test 单测：解析器、归属与状态合成、真实 loopback 探活
+src/logs.js          日志页组装：任务环形缓冲 → 文本页，终端屏幕页 → 统一形状
+test/                node:test 单测：解析器、归属与状态合成、真实 loopback 探活、日志读取
 icon.svg            插件图标（36×36，服务机架 + 状态孔）
 locale/en.json, zh.json  插件页标题、描述
 cordis.patch.yml    bundle 行与默认配置
 ```
 
 ```sh
-node --test test/        # 24 个用例，需要 Node 22+
+node --test test/        # 28 个用例，需要 Node 22+
 ```
 
 零 npm 依赖，`npm test` 等价于上面的命令。Client 侧不 import 任何 `@deepseek-ai/dsh-client-*` 包，只用运行时模块表里的 `react` 和宿主主题变量（`--dsw-alias-*`）。

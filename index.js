@@ -25,7 +25,7 @@ export function resolveConfig(config = {}) {
   const scanIntervalMs = boundedInteger(config.scanIntervalMs, 4000, 1000, 60000)
   const idleScanIntervalMs = Math.max(scanIntervalMs, boundedInteger(config.idleScanIntervalMs, 15000, 2000, 300000))
   const probeTimeoutMs = boundedInteger(config.probeTimeoutMs, 1200, 200, 5000)
-  return { scanIntervalMs, idleScanIntervalMs, probeTimeoutMs, allowKill: config.allowKill !== false }
+  return { scanIntervalMs, idleScanIntervalMs, probeTimeoutMs, allowKill: config.allowKill !== false, allowLog: config.allowLog !== false }
 }
 
 function sendJson(res, status, payload) {
@@ -73,7 +73,28 @@ async function handleRequest(ctx, board, options, req, res) {
         return sendJson(res, 405, { ok: false, error: 'method not allowed' })
       }
       if (url.searchParams.get('fresh') === '1') await board.refresh()
-      return sendJson(res, 200, { ...board.snapshot(), capabilities: { kill: options.allowKill } })
+      return sendJson(res, 200, { ...board.snapshot(), capabilities: { kill: options.allowKill, log: options.allowLog } })
+    }
+    if (route === '/log') {
+      if (req.method !== 'GET' && req.method !== 'POST') {
+        res.setHeader('allow', 'GET, POST')
+        return sendJson(res, 405, { ok: false, error: 'method not allowed' })
+      }
+      if (!options.allowLog) return sendJson(res, 403, { ok: false, error: 'log reading is disabled by configuration' })
+      let body = {}
+      if (req.method === 'POST') {
+        try {
+          body = await readJsonBody(req)
+        } catch (error) {
+          return sendJson(res, 400, { ok: false, error: String(error?.message ?? error) })
+        }
+      }
+      const id = typeof body?.id === 'string' ? body.id : url.searchParams.get('id') ?? ''
+      if (!id) return sendJson(res, 400, { ok: false, error: 'missing service id' })
+      const request = { cursor: body?.cursor ?? url.searchParams.get('cursor'), lines: body?.lines ?? url.searchParams.get('lines') }
+      const outcome = await board.readLog(id, request)
+      if (!outcome.ok) return sendJson(res, outcome.status, { ok: false, error: outcome.error })
+      return sendJson(res, 200, outcome)
     }
     if (route === '/kill') {
       if (req.method !== 'POST') {

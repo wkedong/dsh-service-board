@@ -196,6 +196,23 @@ a.dsb-port:hover { background: color-mix(in srgb, var(--dsw-alias-brand-primary)
       return payload
     }
 
+    async function callLog(id, cursor, lines) {
+      const response = await fetch(apiUrl('log'), {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ id, cursor, lines }),
+      })
+      let payload
+      try {
+        payload = await response.json()
+      } catch {
+        throw new Error(`HTTP ${response.status}`)
+      }
+      if (!response.ok || !payload || payload.ok !== true) throw new Error((payload && payload.error) || `HTTP ${response.status}`)
+      return payload
+    }
+
     function ServiceBoard() {
       const [data, setData] = useState(null)
       const [error, setError] = useState(null)
@@ -206,6 +223,7 @@ a.dsb-port:hover { background: color-mix(in srgb, var(--dsw-alias-brand-primary)
       const [expanded, setExpanded] = useState(() => new Set())
       const [stoppingId, setStoppingId] = useState(null)
       const [notice, setNotice] = useState(null)
+      const [logs, setLogs] = useState(() => new Map())
       const [, setTick] = useState(0)
 
       useEffect(() => {
@@ -266,6 +284,33 @@ a.dsb-port:hover { background: color-mix(in srgb, var(--dsw-alias-brand-primary)
           else next.add(id)
           return next
         })
+      }, [])
+
+      const loadLog = useCallback(async (id, cursor = 0, lines) => {
+        setLogs(previous => {
+          const next = new Map(previous)
+          next.set(id, { loading: true, error: null, ...(previous.get(id) ?? {}) })
+          return next
+        })
+        try {
+          const result = await callLog(id, cursor, lines)
+          setLogs(previous => {
+            const next = new Map(previous)
+            next.set(id, {
+              loading: false, error: null,
+              text: result.text ?? '', kind: result.kind,
+              cursor: result.cursor ?? 0, truncated: result.truncated === true,
+              lossy: result.lossy === true, at: Date.now(),
+            })
+            return next
+          })
+        } catch (failure) {
+          setLogs(previous => {
+            const next = new Map(previous)
+            next.set(id, { ...(previous.get(id) ?? {}), loading: false, error: String(failure?.message || failure) })
+            return next
+          })
+        }
       }, [])
 
       const copy = useCallback((text) => {
@@ -353,7 +398,8 @@ a.dsb-port:hover { background: color-mix(in srgb, var(--dsw-alias-brand-primary)
       }, [workspaceOrder])
 
       const stats = data ? data.stats : null
-      const mayKill = data ? !(data.capabilities && data.capabilities.kill === false) : true
+      const mayCapability = (name) => data ? data.capabilities?.[name] !== false : true
+      const mayKill = mayCapability('kill')
       const now = Date.now()
 
       function renderPorts(service) {
@@ -403,6 +449,14 @@ a.dsb-port:hover { background: color-mix(in srgb, var(--dsw-alias-brand-primary)
           return h('span', { key: port.port }, text)
         })
 
+        // Output log: rendered lazily on first expand and on demand, never
+        // polled with the snapshot. One fetch shows the retained tail.
+        const logState = logs.get(service.id)
+        const liveLog = mayCapability('log') && (service.kind === 'job' || service.kind === 'terminal')
+        const logBlock = liveLog
+          ? renderLog(logState, () => { void loadLog(service.id, 0) })
+          : null
+
         return h('div', { className: 'dsb-details' },
           h('div', { className: 'dsb-kv' }, fields.map(([label, value]) => h('div', { key: label },
             h('span', null, label),
@@ -410,6 +464,7 @@ a.dsb-port:hover { background: color-mix(in srgb, var(--dsw-alias-brand-primary)
           ))),
           service.ports.length > 0 ? h('div', { className: 'dsb-probes' }, probes) : null,
           service.command ? h('pre', { className: 'dsb-cmd', title: '命令文本已做凭据脱敏' }, service.command) : null,
+          logBlock,
           h('div', { className: 'dsb-detailactions' },
             service.ports.map(port => h('button', {
               key: `copy-${port.port}`, type: 'button', className: 'dsb-btn', title: '复制端口号', onClick: () => copy(String(port.port)),
@@ -422,6 +477,29 @@ a.dsb-port:hover { background: color-mix(in srgb, var(--dsw-alias-brand-primary)
             service.kind === 'terminal' ? h('span', { className: 'dsb-hint' }, '终端里的进程请到对应终端里停止（Ctrl+C 或关闭终端）；这里只做观察。') : null,
             service.kind === 'job' && service.status === 'orphan' ? h('span', { className: 'dsb-hint' }, '任务本身已结束，但它启动的子进程仍在监听端口。') : null,
           ),
+        )
+      }
+
+      function renderLog(logState, reload) {
+        const header = h('div', { className: 'dsb-loghead' },
+          h('span', { className: 'dsb-hint' },
+            logState?.loading ? '正在读取输出…' : '输出来自 DSH 已保留的缓冲（任务最多 256 KB，终端最多一屏滚动缓冲），不是完整历史文件。'),
+          h('button', { type: 'button', className: 'dsb-btn', disabled: logState?.loading, onClick: reload }, '重新读取'),
+        )
+        if (logState?.error) {
+          return h('div', { className: 'dsb-logwrap' }, header, h('div', { className: 'dsb-logerr' }, `读取失败：${logState.error}`))
+        }
+        const text = logState?.text ?? ''
+        if (!logState || (!logState.loading && text === '')) {
+          return h('div', { className: 'dsb-logwrap' }, header, h('div', { className: 'dsb-log-empty' }, '暂无保留的输出。'))
+        }
+        const marks = []
+        if (logState.lossy) marks.push('头部已被覆盖丢弃')
+        if (logState.truncated) marks.push('超出本次读取上限')
+        const marksText = marks.length ? `${marks.join('；')}：\n` : ''
+        return h('div', { className: 'dsb-logwrap' },
+          header,
+          h('pre', { className: 'dsb-log', spellCheck: false }, `${marksText}${text}`),
         )
       }
 

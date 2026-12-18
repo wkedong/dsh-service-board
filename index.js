@@ -7,6 +7,7 @@
  * under /service-board/api. Nothing here changes how services are started.
  */
 import { Board } from './src/board.js'
+import { checkRequest } from './src/guard.js'
 
 export const name = 'service-board'
 export const inject = ['webServer']
@@ -64,6 +65,8 @@ function readJsonBody(req) {
 }
 
 async function handleRequest(ctx, board, options, req, res) {
+  const trusted = checkRequest(req.headers ?? {}, req.socket?.remoteAddress ?? '')
+  if (!trusted.ok) return sendJson(res, 403, { ok: false, error: 'forbidden', reason: trusted.reason })
   const url = new URL(req.url ?? '/', 'http://service-board.local')
   const route = url.pathname.slice(API_PREFIX.length) || '/'
   try {

@@ -10,7 +10,7 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const h = React.createElement
-    const { useCallback, useEffect, useMemo, useState } = React
+    const { useCallback, useEffect, useMemo, useRef, useState } = React
 
     const POLL_MS = 2000
 
@@ -89,6 +89,18 @@ a.dsb-port:hover { background: color-mix(in srgb, var(--dsw-alias-brand-primary)
 .dsb-probes { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; color: var(--dsw-alias-label-secondary); }
 .dsb-detailactions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .dsb-hint { font-size: 12px; color: var(--dsw-alias-label-secondary); }
+.dsb-confirm { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 2px; padding: 8px 10px; border-radius: var(--dsw-radius-md, 8px); border: 1px solid color-mix(in srgb, var(--dsw-alias-state-warn-primary) 40%, var(--dsw-alias-border-l1)); background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 8%, transparent); }
+.dsb-confirmtext { flex: 1 1 220px; min-width: 0; font-size: 12px; overflow-wrap: anywhere; color: var(--dsw-alias-label-primary); }
+.dsb-loghead { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.dsb-loghead .dsb-hint { flex: 1 1 auto; min-width: 120px; }
+.dsb-logwrap { border: 1px solid var(--dsw-alias-border-l1); border-radius: var(--dsw-radius-md, 8px); background: var(--dsw-alias-bg-layer-2); }
+.dsb-log { margin: 0; padding: 10px 12px; max-height: 240px; overflow: auto; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--dsw-alias-label-primary); }
+.dsb-logline { display: block; }
+.dsb-logline-err { color: var(--dsw-alias-state-error-primary); }
+.dsb-logline-warn { color: var(--dsw-alias-state-warn-primary); }
+.dsb-log-full .dsb-log { max-height: 60vh; }
+.dsb-log-empty { padding: 18px 12px; text-align: center; font-size: 12px; color: var(--dsw-alias-label-secondary); }
+.dsb-logerr { padding: 8px 12px; font-size: 12px; color: var(--dsw-alias-state-error-primary); border-top: 1px solid var(--dsw-alias-border-l1); }
 .dsb-empty { margin-top: 28px; padding: 44px 24px; text-align: center; border: 1px dashed var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-md, 10px); color: var(--dsw-alias-label-secondary); }
 .dsb-empty h2 { margin: 0 0 6px; font-size: 15px; font-weight: 500; color: var(--dsw-alias-label-primary); }
 .dsb-empty p { margin: 4px 0; font-size: 13px; }
@@ -224,7 +236,20 @@ a.dsb-port:hover { background: color-mix(in srgb, var(--dsw-alias-brand-primary)
       const [stoppingId, setStoppingId] = useState(null)
       const [notice, setNotice] = useState(null)
       const [logs, setLogs] = useState(() => new Map())
+      const [pendingStop, setPendingStop] = useState(null)
+      const [autoLog, setAutoLog] = useState(true)
+      const [logFull, setLogFull] = useState(() => new Set())
+      const logNodes = useRef(new Map())
       const [, setTick] = useState(0)
+
+      const services = data ? data.services : []
+      const workspaceOrder = data ? data.workspaces : []
+      const mayCapability = (name) => data ? data.capabilities?.[name] !== false : true
+      const mayLog = mayCapability('log')
+      const servicesRef = useRef(services)
+      servicesRef.current = services
+      const logsRef = useRef(logs)
+      logsRef.current = logs
 
       useEffect(() => {
         let alive = true
@@ -322,9 +347,13 @@ a.dsb-port:hover { background: color-mix(in srgb, var(--dsw-alias-brand-primary)
         }
       }, [])
 
-      const stopJob = useCallback(async (service) => {
-        const ok = window.confirm(`停止后台任务「${service.name}」？\n任务会收到取消请求，由任务自身收尾。`)
-        if (!ok) return
+      // A native modal belongs to the window, not to the page: in the desktop
+      // app it takes keyboard focus and does not give it back to the composer.
+      // Confirm in the row itself instead.
+      const askStop = useCallback((service) => setPendingStop(service.id), [])
+
+      const confirmStop = useCallback(async (service) => {
+        setPendingStop(null)
         setStoppingId(service.id)
         try {
           const response = await fetch(apiUrl('kill'), {
@@ -353,8 +382,43 @@ a.dsb-port:hover { background: color-mix(in srgb, var(--dsw-alias-brand-primary)
         }
       }, [refresh])
 
-      const services = data ? data.services : []
-      const workspaceOrder = data ? data.workspaces : []
+      // Load the retained output when a row is first expanded, then refresh it
+      // every 4 seconds while the page is visible. This is independent of the
+      // 2-second snapshot poll; nothing is fetched for collapsed rows.
+      useEffect(() => {
+        if (!mayLog) return undefined
+        const ids = [...expanded].filter(id => {
+          const service = servicesRef.current.find(item => item.id === id)
+          return service && (service.kind === 'job' || service.kind === 'terminal')
+        })
+        if (ids.length === 0) return undefined
+        for (const id of ids) if (!logsRef.current.has(id)) void loadLog(id, 0)
+        if (!autoLog) return undefined
+        const timer = setInterval(() => {
+          if (document.hidden) return
+          for (const id of ids) void loadLog(id, 0)
+        }, 4000)
+        return () => clearInterval(timer)
+      }, [expanded, autoLog, mayLog, loadLog])
+
+      // Keep the log scrolled to the newest line unless the user scrolled up.
+      useEffect(() => {
+        for (const node of logNodes.current.values()) {
+          if (node && node.dataset.dsbStick !== '0') node.scrollTop = node.scrollHeight
+        }
+      }, [logs])
+
+      // Escape backs out one level: confirmation, full-screen log, then details.
+      useEffect(() => {
+        const onKey = (event) => {
+          if (event.key !== 'Escape') return
+          if (pendingStop) { setPendingStop(null); return }
+          if (logFull.size) { setLogFull(new Set()); return }
+          if (expanded.size) setExpanded(new Set())
+        }
+        document.addEventListener('keydown', onKey)
+        return () => document.removeEventListener('keydown', onKey)
+      }, [pendingStop, logFull, expanded])
 
       const groups = useMemo(() => {
         const map = new Map()
@@ -398,7 +462,6 @@ a.dsb-port:hover { background: color-mix(in srgb, var(--dsw-alias-brand-primary)
       }, [workspaceOrder])
 
       const stats = data ? data.stats : null
-      const mayCapability = (name) => data ? data.capabilities?.[name] !== false : true
       const mayKill = mayCapability('kill')
       const now = Date.now()
 
@@ -449,13 +512,18 @@ a.dsb-port:hover { background: color-mix(in srgb, var(--dsw-alias-brand-primary)
           return h('span', { key: port.port }, text)
         })
 
-        // Output log: rendered lazily on first expand and on demand, never
-        // polled with the snapshot. One fetch shows the retained tail.
+        // Output log: loaded when the row is expanded, then refreshed on its own
+        // 4-second cadence (see the effect above), not with the snapshot poll.
         const logState = logs.get(service.id)
-        const liveLog = mayCapability('log') && (service.kind === 'job' || service.kind === 'terminal')
+        const liveLog = mayLog && (service.kind === 'job' || service.kind === 'terminal')
         const logBlock = liveLog
-          ? renderLog(logState, () => { void loadLog(service.id, 0) })
+          ? renderLog(service.id, logState, () => { void loadLog(service.id, 0) })
           : null
+        const confirmBlock = pendingStop === service.id ? h('div', { className: 'dsb-confirm' },
+          h('span', { className: 'dsb-confirmtext' }, `停止后台任务「${service.name}」？任务会收到取消请求，由任务自身收尾。`),
+          h('button', { type: 'button', className: 'dsb-btn', onClick: () => setPendingStop(null) }, '取消'),
+          h('button', { type: 'button', className: 'dsb-btn dsb-btn-danger', onClick: () => { void confirmStop(service) } }, '确认停止'),
+        ) : null
 
         return h('div', { className: 'dsb-details' },
           h('div', { className: 'dsb-kv' }, fields.map(([label, value]) => h('div', { key: label },
@@ -465,13 +533,14 @@ a.dsb-port:hover { background: color-mix(in srgb, var(--dsw-alias-brand-primary)
           service.ports.length > 0 ? h('div', { className: 'dsb-probes' }, probes) : null,
           service.command ? h('pre', { className: 'dsb-cmd', title: '命令文本已做凭据脱敏' }, service.command) : null,
           logBlock,
+          confirmBlock,
           h('div', { className: 'dsb-detailactions' },
             service.ports.map(port => h('button', {
               key: `copy-${port.port}`, type: 'button', className: 'dsb-btn', title: '复制端口号', onClick: () => copy(String(port.port)),
             }, `复制端口 ${port.port}`)),
             mayKill && service.kind === 'job' && (service.rawStatus === 'running' || service.rawStatus === 'stopping') ? h('button', {
               type: 'button', className: 'dsb-btn dsb-btn-danger', disabled: stoppingId === service.id || service.rawStatus === 'stopping',
-              onClick: () => stopJob(service),
+              onClick: () => askStop(service),
             }, stoppingId === service.id ? '正在请求…' : '停止任务') : null,
             !mayKill && service.kind === 'job' && (service.rawStatus === 'running' || service.rawStatus === 'stopping') ? h('span', { className: 'dsb-hint' }, '停止功能已关闭，当前为只读模式（allowKill: false）。') : null,
             service.kind === 'terminal' ? h('span', { className: 'dsb-hint' }, '终端里的进程请到对应终端里停止（Ctrl+C 或关闭终端）；这里只做观察。') : null,
@@ -481,26 +550,62 @@ a.dsb-port:hover { background: color-mix(in srgb, var(--dsw-alias-brand-primary)
         )
       }
 
-      function renderLog(logState, reload) {
+      function logLines(text) {
+        return String(text).split('\n').map((line, index) => {
+          let className = 'dsb-logline'
+          if (/\b(ERROR|FATAL|Exception)\b/.test(line)) className += ' dsb-logline-err'
+          else if (/\bWARN\b/.test(line)) className += ' dsb-logline-warn'
+          return h('span', { key: index, className }, `${line}\n`)
+        })
+      }
+
+      function renderLog(serviceId, logState, reload) {
+        const full = logFull.has(serviceId)
         const header = h('div', { className: 'dsb-loghead' },
           h('span', { className: 'dsb-hint' },
             logState?.loading ? '正在读取输出…' : '输出来自 DSH 已保留的缓冲（任务最多 256 KB，终端最多一屏滚动缓冲），不是完整历史文件。'),
+          h('label', { className: 'dsb-check' },
+            h('input', {
+              type: 'checkbox', checked: autoLog,
+              onChange: (event) => setAutoLog(event.target.checked),
+            }),
+            '自动刷新',
+          ),
+          h('button', {
+            type: 'button', className: 'dsb-btn', title: full ? '还原日志高度' : '铺开日志',
+            onClick: () => setLogFull(previous => {
+              const next = new Set(previous)
+              if (next.has(serviceId)) next.delete(serviceId)
+              else next.add(serviceId)
+              return next
+            }),
+          }, full ? '还原' : '全屏'),
           h('button', { type: 'button', className: 'dsb-btn', disabled: logState?.loading, onClick: reload }, '重新读取'),
         )
         if (logState?.error) {
-          return h('div', { className: 'dsb-logwrap' }, header, h('div', { className: 'dsb-logerr' }, `读取失败：${logState.error}`))
+          return h('div', { className: `dsb-logwrap${full ? ' dsb-log-full' : ''}` }, header, h('div', { className: 'dsb-logerr' }, `读取失败：${logState.error}`))
         }
         const text = logState?.text ?? ''
         if (!logState || (!logState.loading && text === '')) {
-          return h('div', { className: 'dsb-logwrap' }, header, h('div', { className: 'dsb-log-empty' }, '暂无保留的输出。'))
+          return h('div', { className: `dsb-logwrap${full ? ' dsb-log-full' : ''}` }, header, h('div', { className: 'dsb-log-empty' }, '暂无保留的输出。'))
         }
         const marks = []
         if (logState.lossy) marks.push('头部已被覆盖丢弃')
         if (logState.truncated) marks.push('超出本次读取上限')
         const marksText = marks.length ? `${marks.join('；')}：\n` : ''
-        return h('div', { className: 'dsb-logwrap' },
+        return h('div', { className: `dsb-logwrap${full ? ' dsb-log-full' : ''}` },
           header,
-          h('pre', { className: 'dsb-log', spellCheck: false }, `${marksText}${text}`),
+          h('pre', {
+            className: 'dsb-log', spellCheck: false,
+            ref: (node) => {
+              if (node) logNodes.current.set(serviceId, node)
+              else logNodes.current.delete(serviceId)
+            },
+            onScroll: (event) => {
+              const el = event.currentTarget
+              el.dataset.dsbStick = el.scrollHeight - el.scrollTop - el.clientHeight < 60 ? '1' : '0'
+            },
+          }, logLines(`${marksText}${text}`)),
         )
       }
 
